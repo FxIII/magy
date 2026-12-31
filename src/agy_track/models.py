@@ -60,6 +60,18 @@ class Workspace:
 
 
 @dataclass(slots=True)
+class AiAnalysis:
+    title: str
+    goal: str
+    status: str
+    next_step: str
+    suggested_status: str = ""  # "keep" | "done" | ""
+    model: str = ""
+    analyzed_step_count: int = 0
+    analyzed_at: str = ""
+
+
+@dataclass(slots=True)
 class ScoredConversation:
     conversation: Conversation
     bucket: Bucket

@@ -183,3 +183,54 @@ def search_fts_conversation_ids(
         return set()
     finally:
         con.close()
+
+
+def load_conversation_excerpt(
+    conversation_id: str,
+    agy_dir: Path = DEFAULT_AGY_DIR,
+    head_chars: int = 2400,
+    tail_chars: int = 4400,
+) -> str:
+    """Extract head and tail text chunks for a conversation from conversations_fts."""
+    db_path = agy_dir / "conversation_summaries.db"
+    if not db_path.exists():
+        return ""
+
+    con = _connect_readonly(db_path)
+    try:
+        rows = con.execute(
+            """
+            SELECT chunk_index, user_body, agent_body
+            FROM conversations_fts
+            WHERE conversation_id = ? AND chunk_index >= 0
+            ORDER BY chunk_index ASC
+            """,
+            (conversation_id,),
+        ).fetchall()
+    except sqlite3.Error:
+        return ""
+    finally:
+        con.close()
+
+    blocks: list[str] = []
+    for row in rows:
+        user_txt = str(row["user_body"] or "").strip()
+        agent_txt = str(row["agent_body"] or "").strip()
+        parts: list[str] = []
+        if user_txt:
+            parts.append(f"UTENTE: {user_txt}")
+        if agent_txt:
+            parts.append(f"AGENTE: {agent_txt}")
+        if parts:
+            blocks.append("\n".join(parts))
+
+    if not blocks:
+        return ""
+
+    full = "\n\n---\n\n".join(blocks)
+    if len(full) <= head_chars + tail_chars + 120:
+        return full
+
+    head = full[:head_chars].rstrip()
+    tail = full[-tail_chars:].lstrip()
+    return f"{head}\n\n[... parte centrale della conversazione omessa ...]\n\n{tail}"

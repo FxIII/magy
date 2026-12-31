@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
 
+from rich.markup import escape as rich_escape
 from textual import events
 from textual.app import App, ComposeResult
 from textual.binding import Binding
@@ -20,7 +22,8 @@ from textual.widgets import (
 )
 
 from .launcher import LaunchTarget, open_workspace_in_iterm2, resolve_cwd
-from .models import ScoredConversation, Workspace
+from .models import AiAnalysis, ScoredConversation, Workspace
+from .ollama import DEFAULT_OLLAMA_MODEL, DEFAULT_OLLAMA_URL, OllamaError, analyze_conversation
 from .scoring import ScoringConfig, score_all
 from .source import DEFAULT_AGY_DIR, load_conversations, search_fts_conversation_ids
 from .state import DEFAULT_STATE_PATH, StateStore
@@ -210,7 +213,9 @@ class AgyTrackApp(App[LaunchTarget | None]):
         height: 1fr;
     }
     #session-detail {
-        height: 6;
+        height: auto;
+        min-height: 5;
+        max-height: 12;
         border-top: solid $panel;
         padding: 0 1;
         background: $surface;
@@ -261,17 +266,24 @@ class AgyTrackApp(App[LaunchTarget | None]):
         state_path: Path = DEFAULT_STATE_PATH,
         config: ScoringConfig | None = None,
         initial_cid: str | None = None,
+        ollama_model: str = DEFAULT_OLLAMA_MODEL,
+        ollama_url: str = DEFAULT_OLLAMA_URL,
+        analyzer: Callable[..., AiAnalysis] | None = None,
     ) -> None:
         super().__init__()
         self.agy_dir = agy_dir
         self.store = StateStore(state_path)
         self.config = config or ScoringConfig()
         self._initial_cid = initial_cid
+        self.ollama_model = ollama_model
+        self.ollama_url = ollama_url
+        self._analyzer = analyzer
 
         self.active_view: str = "sessions"  # "sessions" | "workspaces"
         self.show_all: bool = True
         self.search_query: str = ""
         self.pending_keep: bool = False
+        self._ai_in_progress: set[str] = set()
 
         self.all_scored: list[ScoredConversation] = []
         self.visible_sessions: list[ScoredConversation] = []
@@ -346,12 +358,19 @@ class AgyTrackApp(App[LaunchTarget | None]):
                     if sc.entry
                     else ""
                 )
+                ai = self.store.get_ai_analysis(c.conversation_id)
+                ai_blob = (
+                    f"{ai.title} {ai.goal} {ai.status} {ai.next_step}".lower()
+                    if ai
+                    else ""
+                )
                 in_meta = (
                     q_lower in _effective_title(sc).lower()
                     or q_lower in c.display_title.lower()
                     or q_lower in (c.primary_cwd or "").lower()
                     or q_lower in note
                     or q_lower in ws_name
+                    or q_lower in ai_blob
                     or q_lower in c.conversation_id.lower()
                 )
                 if in_meta or c.conversation_id in fts_ids:
@@ -399,6 +418,13 @@ class AgyTrackApp(App[LaunchTarget | None]):
                 info_parts = list(sc.reasons[:2])
                 if c.is_running:
                     info_parts.insert(0, "RUN")
+                if c.conversation_id in self._ai_in_progress:
+                    info_parts.insert(0, "AI…")
+                else:
+                    ai = self.store.get_ai_analysis(c.conversation_id)
+                    if ai is not None:
+                        stale = c.step_count > ai.analyzed_step_count
+                        info_parts.insert(0, "AI*" if stale else "AI")
                 info = " · ".join(info_parts)
 
                 table.add_row(
@@ -431,20 +457,43 @@ class AgyTrackApp(App[LaunchTarget | None]):
         detail = self.query_one("#session-detail", Static)
         sc = self._selected_session()
         if sc is None:
-            detail.update("Nessuna conversazione selezionata. Premi [a] per vedere tutte o [/] per cercare.")
+            detail.update("Nessuna conversazione selezionata. Premi [f] per cambiare filtro o [/] per cercare.")
             return
         c = sc.conversation
         cwd = resolve_cwd(c, sc.entry) or "(nessuna cartella rilevata)"
         note = sc.entry.note if sc.entry and sc.entry.note else "—"
         size_kb = c.size_bytes / 1024.0
         size_str = f"{size_kb / 1024:.1f} MB" if size_kb >= 1024 else f"{size_kb:.0f} KB"
-        eff_title = _effective_title(sc)
-        detail.update(
-            f"[b]{eff_title}[/b]  ({c.conversation_id[:8]} · {c.step_count} step · {size_str})\n"
-            f"Cartella: {cwd}\n"
-            f"Nota: {note}\n"
-            f"[dim]Enter: resume · kk/k0-9/k+Spazio: keep · e: rinomina · i: ignora · d: done · u: annulla · n: nota · Tab: ws[/dim]"
+        eff_title = rich_escape(_effective_title(sc))
+
+        lines = [
+            f"[b]{eff_title}[/b]  ({c.conversation_id[:8]} · {c.step_count} step · {size_str})",
+            f"Cartella: {rich_escape(cwd)}   |   Nota: {rich_escape(note)}",
+        ]
+
+        if c.conversation_id in self._ai_in_progress:
+            lines.append(f"[cyan]AI: analisi con {rich_escape(self.ollama_model)} in corso...[/cyan]")
+        else:
+            ai = self.store.get_ai_analysis(c.conversation_id)
+            if ai is not None:
+                model_lbl = rich_escape(ai.model or self.ollama_model)
+                stale_lbl = " [yellow](aggiornabile: premi a)[/yellow]" if c.step_count > ai.analyzed_step_count else ""
+                sugg_lbl = f"  ·  Suggerimento: [b]{rich_escape(ai.suggested_status)}[/b]" if ai.suggested_status else ""
+                lines.append(
+                    f"[cyan]AI ({model_lbl})[/cyan]{stale_lbl}: "
+                    f"Titolo: [b]{rich_escape(ai.title)}[/b] [dim][A applica][/dim]{sugg_lbl}"
+                )
+                if ai.goal:
+                    lines.append(f"  Obiettivo: {rich_escape(ai.goal)}")
+                if ai.status:
+                    lines.append(f"  Stato:     {rich_escape(ai.status)}")
+                if ai.next_step:
+                    lines.append(f"  Aperto:    {rich_escape(ai.next_step)}")
+
+        lines.append(
+            "[dim]Enter: resume · kk/k0-9/k+Spazio: keep · a: AI · A: applica titolo · x: rimuovi AI · e: rinomina · i: ignora · d: done · u: annulla · n: nota · f: filtro · Tab: ws[/dim]"
         )
+        detail.update("\n".join(lines))
 
     def _render_workspaces_tables(self, preserve_ws_id: str | None = None) -> None:
         wt = self.query_one("#ws-table", DataTable)
@@ -689,10 +738,19 @@ class AgyTrackApp(App[LaunchTarget | None]):
         elif key == "slash":
             event.stop()
             self.query_one("#search-input", Input).focus()
-        elif key == "a":
+        elif key == "f":
             event.stop()
             self.show_all = not self.show_all
             self._render_sessions_table()
+        elif key == "a":
+            event.stop()
+            self._trigger_ai_analysis()
+        elif key == "A":
+            event.stop()
+            self._apply_ai_title()
+        elif key == "x":
+            event.stop()
+            self._clear_ai_analysis()
 
     def _handle_workspaces_key(self, event: events.Key) -> None:
         key = event.key
@@ -743,6 +801,79 @@ class AgyTrackApp(App[LaunchTarget | None]):
         self.store.set_note(cid, value)
         self.notify("Nota salvata")
         self._reload_conversations()
+
+    def _trigger_ai_analysis(self) -> None:
+        sc = self._selected_session()
+        if sc is None:
+            return
+        conv = sc.conversation
+        cid = conv.conversation_id
+        if cid in self._ai_in_progress:
+            self.notify("Analisi AI già in corso per questa sessione")
+            return
+
+        self._ai_in_progress.add(cid)
+        self._render_sessions_table()
+        self.notify(f"Analisi con {self.ollama_model} avviata...")
+
+        analyzer = self._analyzer or analyze_conversation
+
+        def _worker() -> None:
+            try:
+                result = analyzer(
+                    conv,
+                    agy_dir=self.agy_dir,
+                    model=self.ollama_model,
+                    base_url=self.ollama_url,
+                )
+            except OllamaError as exc:
+                self.call_from_thread(self._on_ai_done, cid, None, str(exc))
+                return
+            except Exception as exc:  # pragma: no cover - defensive
+                self.call_from_thread(self._on_ai_done, cid, None, f"Errore imprevisto AI: {exc}")
+                return
+            self.call_from_thread(self._on_ai_done, cid, result, None)
+
+        self.run_worker(_worker, thread=True, exclusive=False)
+
+    def _on_ai_done(
+        self,
+        cid: str,
+        analysis: AiAnalysis | None,
+        error_msg: str | None,
+    ) -> None:
+        self._ai_in_progress.discard(cid)
+        if error_msg is not None or analysis is None:
+            self.notify(error_msg or "Analisi AI fallita", severity="error")
+            self._render_sessions_table()
+            return
+        self.store.set_ai_analysis(cid, analysis)
+        self.notify(f"AI pronta: {analysis.title[:48]}")
+        self._render_sessions_table()
+
+    def _apply_ai_title(self) -> None:
+        sc = self._selected_session()
+        if sc is None:
+            return
+        cid = sc.conversation.conversation_id
+        ai = self.store.get_ai_analysis(cid)
+        if ai is None or not ai.title.strip():
+            self.notify("Nessun titolo AI disponibile: premi 'a' per analizzare prima", severity="warning")
+            return
+        self.store.set_title(cid, ai.title)
+        self.notify(f"Titolo AI applicato: {ai.title[:48]}")
+        self._reload_conversations()
+
+    def _clear_ai_analysis(self) -> None:
+        sc = self._selected_session()
+        if sc is None:
+            return
+        cid = sc.conversation.conversation_id
+        if self.store.clear_ai_analysis(cid):
+            self.notify("Analisi AI rimossa")
+            self._render_sessions_table()
+        else:
+            self.notify("Nessuna analisi AI da rimuovere", severity="warning")
 
     def _on_workspace_created(self, value: str | None) -> None:
         if not value or not value.strip():

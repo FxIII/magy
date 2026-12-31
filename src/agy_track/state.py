@@ -8,7 +8,7 @@ from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .models import TrackedEntry, TrackStatus, Workspace
+from .models import AiAnalysis, TrackedEntry, TrackStatus, Workspace
 
 DEFAULT_STATE_PATH = Path.home() / ".config" / "agy-track" / "state.json"
 
@@ -29,12 +29,20 @@ class StateStore:
         self.path = path
         self.workspaces: list[Workspace] = [Workspace(id="default", name="Default")]
         self.entries: dict[str, TrackedEntry] = {}
-        self._undo_stack: list[tuple[str, list[Workspace], dict[str, TrackedEntry]]] = []
+        self.ai_cache: dict[str, AiAnalysis] = {}
+        self._undo_stack: list[
+            tuple[str, list[Workspace], dict[str, TrackedEntry], dict[str, AiAnalysis]]
+        ] = []
         self.load()
 
     def _push_undo(self, label: str) -> None:
         self._undo_stack.append(
-            (label, copy.deepcopy(self.workspaces), copy.deepcopy(self.entries))
+            (
+                label,
+                copy.deepcopy(self.workspaces),
+                copy.deepcopy(self.entries),
+                copy.deepcopy(self.ai_cache),
+            )
         )
         if len(self._undo_stack) > 50:
             self._undo_stack.pop(0)
@@ -42,9 +50,10 @@ class StateStore:
     def undo(self) -> str | None:
         if not self._undo_stack:
             return None
-        label, workspaces, entries = self._undo_stack.pop()
+        label, workspaces, entries, ai_cache = self._undo_stack.pop()
         self.workspaces = workspaces
         self.entries = entries
+        self.ai_cache = ai_cache
         self.save()
         return label
 
@@ -82,12 +91,28 @@ class StateStore:
                 updated_at=str(data.get("updated_at") or ""),
             )
 
+        self.ai_cache = {}
+        for cid, data in raw.get("ai_cache", {}).items():
+            if not isinstance(data, dict):
+                continue
+            self.ai_cache[str(cid)] = AiAnalysis(
+                title=str(data.get("title") or ""),
+                goal=str(data.get("goal") or ""),
+                status=str(data.get("status") or ""),
+                next_step=str(data.get("next_step") or ""),
+                suggested_status=str(data.get("suggested_status") or ""),
+                model=str(data.get("model") or ""),
+                analyzed_step_count=int(data.get("analyzed_step_count") or 0),
+                analyzed_at=str(data.get("analyzed_at") or ""),
+            )
+
     def save(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         payload = {
             "version": 1,
             "workspaces": [asdict(w) for w in self.workspaces],
             "entries": {cid: asdict(e) for cid, e in self.entries.items()},
+            "ai_cache": {cid: asdict(a) for cid, a in self.ai_cache.items()},
         }
         tmp_path = self.path.with_suffix(".json.tmp")
         tmp_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
@@ -234,3 +259,18 @@ class StateStore:
             for cid, entry in self.entries.items()
             if entry.status == "kept" and entry.workspace_id == workspace_id
         ]
+
+    def get_ai_analysis(self, conversation_id: str) -> AiAnalysis | None:
+        return self.ai_cache.get(conversation_id)
+
+    def set_ai_analysis(self, conversation_id: str, analysis: AiAnalysis) -> None:
+        self.ai_cache[conversation_id] = analysis
+        self.save()
+
+    def clear_ai_analysis(self, conversation_id: str) -> bool:
+        if conversation_id not in self.ai_cache:
+            return False
+        self._push_undo("rimuovi analisi AI")
+        del self.ai_cache[conversation_id]
+        self.save()
+        return True
